@@ -592,8 +592,8 @@ pub(crate) struct HostPipeline {
 enum Fallback<T> {
     /// Made, with the rectangle geometry stage if the `bool`.
     Made(T, bool),
-    /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
-    /// and not refused.
+    /// Its blob is on disk, or it is only named: not made now
+    /// (`super::blobs::unless_on_disk`, `found_on_disk`), and not refused.
     PassedOver,
     /// The host refused it.
     Refused(windows::core::Error),
@@ -876,6 +876,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Only named (`super::blobs::found_on_disk`): not made.
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -931,7 +933,8 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                // Its blob is on disk, or it is only named: not made now
+                // (`super::blobs::unless_on_disk`, `found_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
@@ -1048,7 +1051,8 @@ impl HostPipeline {
                 }
                 pso
             }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // Its blob is on disk, or it is only named: not made now
+            // (`super::blobs::unless_on_disk`, `found_on_disk`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
