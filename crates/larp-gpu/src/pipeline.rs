@@ -994,6 +994,16 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// With no title running: every pipeline the lists of earlier runs name is
+/// made (`make::warm`) and its blob written (`blobs::end`), so that the
+/// next start of the title finds them made. `None` without a host device.
+pub fn warm(said: impl FnMut(u64, u64)) -> Option<(u64, u64)> {
+    crate::host::host()?;
+    let counts = make::warm(said);
+    blobs::end();
+    Some(counts)
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

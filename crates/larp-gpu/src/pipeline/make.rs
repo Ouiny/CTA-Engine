@@ -1215,6 +1215,24 @@ fn listed() {
     progress();
 }
 
+/// With no title running (`larp warm`): the listed pipelines are queued
+/// ([`listed`]) and this returns when the workers have made them all, as
+/// they are made while the title stands at its menu; what a later start of
+/// the title finds is their blobs on disk. `said` is given the count made
+/// and the count there is, twice a second; the two at the end are returned.
+pub(crate) fn warm(mut said: impl FnMut(u64, u64)) -> (u64, u64) {
+    listed();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let made = FINISHED.load(Ordering::Relaxed);
+        said(made, made + waiting);
+        if LISTED_QUEUED.load(Ordering::Relaxed) && waiting == 0 && BUSY.load(Ordering::Relaxed) == 0 {
+            return (made, made + waiting);
+        }
+    }
+}
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 

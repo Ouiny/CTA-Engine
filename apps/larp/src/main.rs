@@ -20,6 +20,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod ultrawide;
+mod warm;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -132,6 +133,11 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the host pipelines earlier runs listed, with no title running:
+    /// what the title otherwise waits for at its menu. Run it with the
+    /// environment of the runs it is for (a translation switch changes
+    /// what is made). Prints `warm <made> / <of>` as it goes.
+    Warm,
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -229,6 +235,7 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Warm => warm::run(),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
