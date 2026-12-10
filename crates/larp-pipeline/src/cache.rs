@@ -1,11 +1,36 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
 use crate::Converter;
+
+/// Whether [`Cache::get_or_convert`] only gives what is cached ([`lookup_only`]).
+static LOOKUP_ONLY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// A miss was refused on this thread ([`lookup_only`], [`take_refused`]).
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// From now on, in this process, [`Cache::get_or_convert`] gives only what is
+/// cached: a miss is an error, nothing is converted and nothing written. For
+/// a count of what is cached that must not spend the conversions' time
+/// (`larp warm --check`).
+pub fn lookup_only() {
+    LOOKUP_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`Cache::get_or_convert`] refused a miss on this thread since the
+/// last call ([`lookup_only`]): what tells an output not cached from one that
+/// does not convert.
+pub fn take_refused() -> bool {
+    REFUSED.replace(false)
+}
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +73,12 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.get(converter, input, LOOKUP_ONLY.load(Ordering::Relaxed))
+    }
+
+    /// [`Cache::get_or_convert`]; with `only_cached` a miss is refused
+    /// ([`lookup_only`]).
+    fn get(&self, converter: &dyn Converter, input: &[u8], only_cached: bool) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
@@ -56,6 +87,14 @@ impl Cache {
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
+        }
+        if only_cached {
+            REFUSED.set(true);
+            anyhow::bail!(
+                "converter {} v{}: not cached, and only what is cached is given",
+                converter.id(),
+                converter.version()
+            );
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
@@ -319,6 +358,30 @@ mod tests {
             .get_or_convert(&converter, b"stale-tmp")
             .expect("stale .tmp file must not fail the conversion");
         assert_eq!(std::fs::read(&published).unwrap(), b"stale-tmp");
+    }
+
+    /// Only what is cached ([`lookup_only`]): a hit is given as before, a
+    /// miss is refused without converting or writing, and said as refused on
+    /// its thread once.
+    #[test]
+    fn only_cached_refuses_a_miss_without_converting() {
+        let dir = TestDir::new();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_vec())
+        });
+        let _ = take_refused();
+        assert!(dir.0.get(&converter, b"miss", true).is_err());
+        assert!(take_refused(), "the miss is said as refused");
+        assert!(!take_refused(), "and taken");
+        assert!(!dir.0.path_for(&CacheKey::new(&converter, b"miss")).exists(), "nothing written");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let path = dir.0.get(&converter, b"hit", false).unwrap();
+        assert_eq!(dir.0.get(&converter, b"hit", true).unwrap(), path);
+        assert!(!take_refused(), "a hit is not refused");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
