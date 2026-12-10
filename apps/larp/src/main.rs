@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod warm;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -164,6 +165,17 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the host pipelines earlier runs listed, with no title running:
+    /// what the title otherwise waits for at its menu. Run it with the
+    /// environment of the runs it is for (a translation switch changes
+    /// what is made). Prints `warm <made> / <of>` as it goes.
+    Warm {
+        /// Make nothing: print `warm check <missing> / <of>`, the listed
+        /// pipelines a warm-up would have to make (no usable blob on disk)
+        /// and the ones it would queue, and exit.
+        #[arg(long)]
+        check: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -294,6 +306,8 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Warm { check: false } => warm::run(),
+        Command::Warm { check: true } => warm::check(),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
@@ -453,6 +467,16 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
+/// The launcher's two calls: `larp warm`, and `larp warm --check`.
+#[cfg(test)]
+#[test]
+fn warm_takes_check_and_nothing_else() {
+    let parsed = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+    assert!(matches!(parsed(&["larp", "warm"]), Ok(Command::Warm { check: false })));
+    assert!(matches!(parsed(&["larp", "warm", "--check"]), Ok(Command::Warm { check: true })));
+    assert!(parsed(&["larp", "warm", "--jobs", "2"]).is_err());
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).

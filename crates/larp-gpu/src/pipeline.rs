@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The translation, and the quad mask variant, had none because the
+    /// shader cache had none and only cached ones are taken
+    /// (`larp warm --check`, [`check_warm`]): not a program that fails.
+    uncached: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +116,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                uncached: Default::default(),
             })
         })
         .clone()
@@ -147,6 +152,9 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
                 drop(zone);
+                if larp_pipeline::take_refused() {
+                    self.uncached[0].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
@@ -215,6 +223,12 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    Err(e) if self.uncached(false) => tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: no cached translation"
+                    ),
                     // One of the title's known ones (#81): counted, and said in one line for all.
                     Err(e) if known::harmless(self.stage, &self.hash, e) => {
                         tracing::debug!(
@@ -265,6 +279,14 @@ impl Shader {
         )
     }
 
+    /// Whether its translation, or with `quad` its quad mask variant's, was
+    /// not to be had only because the shader cache had none and only cached
+    /// ones are taken (`larp warm --check`): it is not said as a program that
+    /// fails, and its pipelines are counted as ones a warm-up makes.
+    pub(crate) fn uncached(&self, quad: bool) -> bool {
+        self.uncached[usize::from(quad)].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -289,6 +311,9 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true);
                 drop(zone);
+                if larp_pipeline::take_refused() {
+                    self.uncached[1].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 match done {
                     Ok(t) => {
                         let first = depth_first(&self.container);
@@ -302,6 +327,10 @@ impl Shader {
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
                         Some(t)
+                    }
+                    Err(e) if self.uncached(true) => {
+                        tracing::debug!(hash = %self.hash, error = %e, "quad mask variant: no cached translation");
+                        None
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -390,6 +419,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        uncached: Default::default(),
     }))
 }
 
@@ -1014,6 +1044,32 @@ pub fn wait_until_all_made() {
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
+}
+
+/// With no title running: every pipeline the lists of earlier runs name is
+/// made (`make::warm`) and its blob written (`blobs::end`), so that the
+/// next start of the title finds them made. `None` without a host device.
+pub fn warm(said: impl FnMut(u64, u64)) -> Option<(u64, u64)> {
+    crate::host::host()?;
+    let counts = make::warm(said);
+    blobs::end();
+    Some(counts)
+}
+
+/// With no title running (`larp warm --check`): of the host pipelines
+/// [`warm`] queues, how many it would make (no usable blob on disk) and how
+/// many there are (`make::check`), with nothing made, compiled, translated
+/// or written. The host device is made: a blob's name is the hash of the
+/// translated code and root signature, and both follow from what the host
+/// is (`crate::shader_cache`'s host values: its view heap's limit, its
+/// waves, its vendor). Translations are taken from the shader cache only
+/// (`larp_pipeline::lookup_only`): after a change to the translator a
+/// check would otherwise translate every shader. `None` without a host
+/// device.
+pub fn check_warm() -> Option<(u64, u64)> {
+    crate::host::host()?;
+    larp_pipeline::lookup_only();
+    Some(make::check())
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
