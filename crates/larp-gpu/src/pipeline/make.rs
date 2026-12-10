@@ -168,18 +168,7 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
+        let host = || self.host();
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -296,6 +285,56 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+    }
+
+    /// Its host pipeline, or its quad mask variant's ([`Pending::quad_of`]).
+    fn host(&self) -> Option<HostPipeline> {
+        match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        }
+    }
+
+    /// Whether [`Pending::make`] would make it, not only create it from its
+    /// blob or pass it over ([`check`]): it is not left out, the warm
+    /// manifest does not name a blob of it that is on disk
+    /// (`super::manifest`), and its blob is not on disk under the name its
+    /// host description gives (`super::blobs::found_on_disk`), or it is not
+    /// named because one of its programs has no cached translation
+    /// (`Shader::uncached`: none is made then, and a change to the
+    /// translator leaves none). The manifest is asked as for a pipeline made
+    /// only for its blob, whatever kind it is: one kept once made has the
+    /// same name, and is created from that blob. A program that does not
+    /// translate and has a replacement made without its translation
+    /// (`crate::shader_replace`) is named with it, as when it is made. One
+    /// the host refuses before naming it, its programs translated, is made
+    /// by none and counts as not.
+    fn needs_making(&self) -> bool {
+        if left_out(&self.shaders).is_some() {
+            return false;
+        }
+        let expected = super::manifest::expected(&self.key);
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            true,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        if decision == super::manifest::Warm::Skip {
+            return false;
+        }
+        match super::blobs::found_on_disk(|| drop(self.host())) {
+            Some(found) => !found,
+            None => self.shaders.iter().any(|s| s.uncached(false) || (self.base.is_some() && s.uncached(true))),
         }
     }
 
@@ -1306,8 +1345,8 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// Hands `p` to the workers unless it is queued or made, or is not to be
+/// queued ([`queued_at_all`]).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
@@ -1315,9 +1354,15 @@ fn queue(p: &Arc<Pending>) {
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    if queued_at_all(p) {
         start(p, QUEUED);
     }
+}
+
+/// Whether `p` is handed to the workers at all: it has shaders, and none of
+/// them is skipped (`LARP_SKIP_PIPELINES`).
+fn queued_at_all(p: &Pending) -> bool {
+    super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
 }
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
@@ -1474,37 +1519,8 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
-        let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
-        // What is read here is also what the first save of the list needs
-        // of the files (`super::created::seed`), so that the blobs' writer
-        // does not read and key them again; only when both read whole.
-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
-            let p = shared(pending);
-            queue(&p);
-            queued += 1;
-            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
-            p
-        }));
-        let without_shader = match read {
+        let listing = each_listed(queue);
+        let without_shader = match listing.read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
                 super::created::seed(read);
@@ -1517,9 +1533,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
-            queued,
-            quad_mask_variants = variants,
+            listed = listing.queued + without_shader,
+            queued = listing.queued,
+            quad_mask_variants = listing.variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1531,6 +1547,107 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// What [`each_listed`] went through: the pipelines it gave, the quad mask
+/// variants among them, and what it read of the files (`None` without a
+/// pipelines folder).
+struct Listing {
+    queued: u64,
+    variants: u64,
+    read: Option<std::io::Result<super::created::ListedRead>>,
+}
+
+/// Gives `each` the pipeline of each creation the list of earlier runs
+/// names (`super::created::read_listed`), the one the title's creation of it
+/// will find ([`shared`]), and after it its quad mask variant where one is
+/// prewarmed: what [`listed`] queues, and [`check`] names.
+fn each_listed(mut each: impl FnMut(&Arc<Pending>)) -> Listing {
+    let with_variant = super::created::quads();
+    let [mut queued, mut variants] = [0u64; 2];
+    // What is read here is also what the first save of the list needs
+    // of the files (`super::created::seed`), so that the blobs' writer
+    // does not read and key them again; only when both read whole.
+    let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+        let p = shared(pending);
+        each(&p);
+        queued += 1;
+        // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+        // quad sample mask (the title's dithered fade-in), not only those
+        // an earlier run's draw asked a variant of. An unseen variant is
+        // not ready at its first fade-in draw: since v1.2.1 that draw is
+        // drawn whole with the base pipeline until the workers have made
+        // it (by default), or waits for it to be compiled on the draw
+        // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
+        // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
+        // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
+        // is opt-in: #109 narrowed the startup prewarm to the variants
+        // used before, as guessed ones caused real creations on warm
+        // starts. `takes_quad_mask` keeps the guess to pipelines that can
+        // take the mask at all.
+        if let Some(g) = p.graphics.as_deref()
+            && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+        {
+            each(&shared(Pending::quad_of(&p)));
+            variants += 1;
+        }
+        p
+    }));
+    Listing { queued, variants, read }
+}
+
+/// With no title running (`larp warm --check`): how many of the pipelines
+/// [`warm`] queues it would make, and how many it queues, with none made.
+/// Each listed one ([`each_listed`]) is named by the code that makes it
+/// (`Pending::needs_making`) on as many threads as the CPU has: its
+/// translations read from the shader cache, its root signature made, its
+/// blob's file looked for. What a warm-up only creates from a blob (a
+/// compute pipeline, a graphics one a draw of an earlier run asked for, a
+/// quad mask variant) counts as not made.
+pub(crate) fn check() -> (u64, u64) {
+    // As before the listed ones are queued: those it names are not described.
+    super::manifest::load();
+    let mut all: Vec<Arc<Pending>> = Vec::new();
+    let mut seen = HashSet::new();
+    let listing = each_listed(|p| {
+        if queued_at_all(p) && seen.insert(p.key.clone()) {
+            all.push(p.clone());
+        }
+    });
+    if let Some(Err(e)) = &listing.read {
+        tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
+    }
+    let next = AtomicUsize::new(0);
+    let missing = AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(p) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    missing.fetch_add(u64::from(p.needs_making()), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (missing.into_inner(), all.len() as u64)
+}
+
+/// With no title running (`larp warm`): the listed pipelines are queued
+/// ([`listed`]) and this returns when the workers have made them all, as
+/// they are made while the title stands at its menu; what a later start of
+/// the title finds is their blobs on disk. `said` is given the count made
+/// and the count there is, twice a second; the two at the end are returned.
+pub(crate) fn warm(mut said: impl FnMut(u64, u64)) -> (u64, u64) {
+    listed();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let made = FINISHED.load(Ordering::Relaxed);
+        said(made, made + waiting);
+        if LISTED_QUEUED.load(Ordering::Relaxed) && waiting == 0 && BUSY.load(Ordering::Relaxed) == 0 {
+            return (made, made + waiting);
+        }
+    }
 }
 
 /// `LARP_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
@@ -3179,6 +3296,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            uncached: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

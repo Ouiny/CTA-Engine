@@ -193,6 +193,43 @@ fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     assert!(!resident.release_if_unasked(true));
 }
 
+/// Naming a pipeline (`larp warm --check`) says whether its entry is on disk,
+/// for every kind, compute too, and creates, reads and writes nothing; the
+/// thread then makes pipelines as before.
+#[test]
+fn naming_finds_the_entry_and_creates_nothing() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    let named = |kind: &'static str| {
+        found_on_disk(|| {
+            let made = pipeline_in(
+                Some(&store),
+                PSO,
+                kind,
+                |_| -> windows::core::Result<Arc<[u8]>> { panic!("a pipeline only named is not created") },
+                |_| panic!("nor its blob asked for"),
+            );
+            assert_eq!(made.unwrap_err().code(), E_ABORT);
+            assert!(passed_over(), "the caller sees it passed over, not refused");
+        })
+    };
+    for kind in KINDS {
+        assert_eq!(named(kind), Some(false), "{kind}: no entry yet");
+    }
+    assert_eq!(found_on_disk(|| ()), None, "none asked for");
+    assert!(!passed_over());
+
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    for kind in KINDS {
+        assert_eq!(named(kind), Some(true), "{kind}: its entry is on disk");
+    }
+    assert!(!driver.request(&store, BLOB_A, false), "made from its blob after naming");
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
 fn a_b_a(identity_b: WindowsIdentity) {
     let scratch = Scratch::new();
     let driver = Driver::default();
