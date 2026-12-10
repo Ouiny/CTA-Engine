@@ -141,18 +141,7 @@ impl Pending {
             return;
         }
         super::blobs::pipeline_key(&self.key);
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
+        let host = || self.host();
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -218,6 +207,42 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+    }
+
+    /// Its host pipeline, or its quad mask variant's ([`Pending::quad_of`]).
+    fn host(&self) -> Option<HostPipeline> {
+        match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        }
+    }
+
+    /// Whether [`Pending::make`] would make it, not only create it from its
+    /// blob ([`check`]): it is not left out, and its blob is not on disk
+    /// under the name its host description gives
+    /// (`super::blobs::found_on_disk`), or it is not named because one of
+    /// its programs has no cached translation (`Shader::uncached`: none is
+    /// made then, and a change to the translator leaves none). A program
+    /// that does not translate and has a replacement made without its
+    /// translation (`crate::shader_replace`) is named with it, as when it is
+    /// made. One the host refuses before naming it, its programs translated,
+    /// is made by none and counts as not.
+    fn needs_making(&self) -> bool {
+        if left_out(&self.shaders).is_some() {
+            return false;
+        }
+        match super::blobs::found_on_disk(|| drop(self.host())) {
+            Some(found) => !found,
+            None => self.shaders.iter().any(|s| s.uncached(false) || (self.base.is_some() && s.uncached(true))),
         }
     }
 
@@ -1120,16 +1145,22 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// Hands `p` to the workers unless it is queued or made, or is not to be
+/// queued ([`queued_at_all`]).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
         return;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    if queued_at_all(p) {
         start(p, QUEUED);
     }
+}
+
+/// Whether `p` is handed to the workers at all: it has shaders, and none of
+/// them is skipped (`LARP_SKIP_PIPELINES`).
+fn queued_at_all(p: &Pending) -> bool {
+    super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1167,42 +1198,13 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
-        }
+        let counts = each_listed(queue);
         tracing::info!(
-            listed = list.len(),
-            queued,
-            quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
-            without_a_stored_shader = without_shader,
+            listed = counts.listed,
+            queued = counts.queued,
+            quad_mask_variants = counts.variants,
+            their_target_sets = counts.target_sets,
+            without_a_stored_shader = counts.without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -1213,6 +1215,88 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// What [`each_listed`] went through: the creations listed, those given
+/// (with a stored container for each shader), the quad mask variants among
+/// them and their target sets, and the creations a shader's container was
+/// missing for.
+struct ListedCounts {
+    listed: usize,
+    queued: u64,
+    variants: u64,
+    target_sets: usize,
+    without_shader: u64,
+}
+
+/// Gives `each` the pipeline of each creation the list of earlier runs
+/// names (`super::created`), and after it its quad mask variant if it draws
+/// to a target set a variant was drawn with ([`listed`]): the ones the
+/// title's creations will find ([`shared`]). A creation with a shader whose
+/// container is not stored is passed over.
+fn each_listed(mut each: impl FnMut(&Arc<Pending>)) -> ListedCounts {
+    let list = super::created::list();
+    let bytes = super::created::container_bytes();
+    let mut stored = super::created::ListedShaders::new(&bytes);
+    let with_variant = super::created::quads();
+    let target_sets: HashSet<String> = list
+        .iter()
+        .filter(|listed| with_variant.contains(&listed.key()))
+        .filter_map(|listed| Some(listed.graphics()?.target_set()))
+        .collect();
+    let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+    for listed in &list {
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders
+            .iter()
+            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .collect();
+        let Some(shaders) = shaders else {
+            without_shader += 1;
+            continue;
+        };
+        let graphics = listed.graphics();
+        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+        let p = shared(Pending::new(shaders, graphics));
+        each(&p);
+        queued += 1;
+        if variant {
+            each(&shared(Pending::quad_of(&p)));
+            variants += 1;
+        }
+    }
+    ListedCounts { listed: list.len(), queued, variants, target_sets: target_sets.len(), without_shader }
+}
+
+/// With no title running (`larp warm --check`): how many of the pipelines
+/// [`warm`] queues it would make, and how many it queues, with none made.
+/// Each listed one ([`each_listed`]) is named by the code that makes it
+/// (`Pending::needs_making`) on as many threads as the CPU has: its
+/// translations read from the shader cache, its root signature made, its
+/// blob's file looked for. What a warm-up only creates from a blob (a
+/// compute pipeline, a graphics one a draw of an earlier run asked for)
+/// counts as not made.
+pub(crate) fn check() -> (u64, u64) {
+    let mut all: Vec<Arc<Pending>> = Vec::new();
+    let mut seen = HashSet::new();
+    each_listed(|p| {
+        if queued_at_all(p) && seen.insert(p.key.clone()) {
+            all.push(p.clone());
+        }
+    });
+    let next = AtomicUsize::new(0);
+    let missing = AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(p) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    missing.fetch_add(u64::from(p.needs_making()), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (missing.into_inner(), all.len() as u64)
 }
 
 /// With no title running (`larp warm`): the listed pipelines are queued

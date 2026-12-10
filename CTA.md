@@ -10,6 +10,7 @@ This is a fork of [larp-amd](https://github.com/iceboerg00/larp-amd) (itself a f
 | Date | Change |
 |---|---|
 | 2026-12-10 | `larp warm`: makes the host pipelines earlier runs listed with no title running, printing `warm <made> / <of>` as it goes (`apps/larp/src/warm.rs`, `larp_gpu::pipeline::warm`). |
+| 2026-12-10 | `larp warm --check`: prints `warm check <missing> / <of>`, how many of those pipelines have no blob on disk, without making any (`larp_gpu::pipeline::check_warm`). |
 
 ## Build
 

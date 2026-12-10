@@ -137,7 +137,13 @@ enum Command {
     /// what the title otherwise waits for at its menu. Run it with the
     /// environment of the runs it is for (a translation switch changes
     /// what is made). Prints `warm <made> / <of>` as it goes.
-    Warm,
+    Warm {
+        /// Make nothing: print `warm check <missing> / <of>`, the listed
+        /// pipelines a warm-up would have to make (no usable blob on disk)
+        /// and the ones it would queue, and exit.
+        #[arg(long)]
+        check: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -235,7 +241,8 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Warm => warm::run(),
+        Command::Warm { check: false } => warm::run(),
+        Command::Warm { check: true } => warm::check(),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]

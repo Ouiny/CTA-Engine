@@ -786,6 +786,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Only named (`super::blobs::found_on_disk`): not made.
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -846,7 +848,8 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                // Its blob is on disk, or it is only named: not made now
+                // (`super::blobs::unless_on_disk`, `found_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
@@ -954,7 +957,8 @@ impl HostPipeline {
         tracing::trace!(?shaders, "host pipeline: creating");
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && super::blobs::passed_over() {
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // Its blob is on disk, or it is only named: not made now
+            // (`super::blobs::unless_on_disk`, `found_on_disk`).
             return None;
         }
         if made.is_err() && rect_gs.is_some() {

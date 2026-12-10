@@ -5,6 +5,10 @@
 //!
 //! The caches are opened as `run` opens them, and our replacement shaders
 //! too: a pipeline's blob is named by its translated code.
+//!
+//! `larp warm --check` makes none: it counts those a warm-up would make
+//! (`larp_gpu::pipeline::check_warm`), for a launcher to ask whether to warm
+//! up before the title starts.
 
 use std::io::Write;
 use std::time::Instant;
@@ -12,9 +16,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 pub fn run() -> Result<()> {
-    let cfg = larp_core::Config::load()?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    open_caches()?;
     let began = Instant::now();
     let mut last = (u64::MAX, u64::MAX);
     let (made, of) = larp_hle::modules::d3d12x::warm_pipelines(|made, of| {
@@ -27,4 +29,22 @@ pub fn run() -> Result<()> {
     .context("no host D3D12 device")?;
     println!("warm done {made} / {of} in {} s", began.elapsed().as_secs());
     Ok(())
+}
+
+/// `larp warm --check`: prints `warm check <missing> / <of>`, of the listed
+/// pipelines the ones a warm-up would make and the ones it would queue
+/// (`0 / 0` with no list, a first run).
+pub fn check() -> Result<()> {
+    open_caches()?;
+    let (missing, of) = larp_hle::modules::d3d12x::check_warm_pipelines().context("no host D3D12 device")?;
+    println!("warm check {missing} / {of}");
+    Ok(())
+}
+
+/// The shader cache, the pipelines' beside it, and our replacement shaders,
+/// as `run` opens them.
+fn open_caches() -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)
 }

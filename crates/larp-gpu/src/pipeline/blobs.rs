@@ -528,10 +528,31 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
-/// another way.
+/// this thread ([`unless_on_disk`], [`found_on_disk`]): not a failure, and
+/// not to be tried another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
+}
+
+thread_local! {
+    /// This thread only names pipelines ([`found_on_disk`]), and whether
+    /// [`pipeline`] found the entry of the one it was asked for (`None`
+    /// before it is asked).
+    static NAMING: std::cell::Cell<(bool, Option<bool>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// Whether the entry of the pipeline `make` asks [`pipeline`] for is on
+/// disk or queued for the writer ([`on_disk`]), for every kind: `make` sees
+/// the creation passed over ([`passed_over`]), and nothing is created,
+/// read or written. `None` if `make` asked for none (a pipeline refused
+/// before it is named). For `larp warm --check` (`super::make::check`):
+/// the entry's name is the hash of the host description, translated code
+/// included ([`name`]), so it is worked out by the code that makes it.
+pub(crate) fn found_on_disk(make: impl FnOnce()) -> Option<bool> {
+    NAMING.set((true, None));
+    make();
+    WARMING.set((false, false));
+    NAMING.replace((false, None)).1
 }
 
 /// Whether the entry named `name` is queued for the writer or on disk at
@@ -667,6 +688,11 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if NAMING.get().0 {
+        NAMING.set((true, Some(on_disk(name))));
+        WARMING.set((false, true));
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
