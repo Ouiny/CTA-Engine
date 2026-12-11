@@ -1772,10 +1772,23 @@ mod host {
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        /// Slots (a bit each) whose pad was read at rest for another window
+        /// in front and has had a button down ever since.
+        away: u32,
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    /// `LARP_PAD_BACKGROUND=1`: the pads are given to the title whatever
+    /// window is in front, as before. Without it a pad reads at rest while
+    /// another process's window is in front (a launcher shown over the game,
+    /// Alt+Tab), as the keys already do.
+    fn pad_in_background() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_PAD_BACKGROUND").is_ok_and(|v| v == "1"))
+    }
+
+    impl Host {
+        /// The host's reading of the pad in `slot`.
+        fn read(&mut self, slot: usize) -> Option<PadState> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1825,6 +1838,35 @@ mod host {
             }
             ps_slot(slot, u64::MAX);
             None
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // Read as ever, so that connects, packets and activity stay
+            // true; only what the title is given is the pad at rest.
+            let pad = self.read(slot)?;
+            if pad_in_background() {
+                return Some(pad);
+            }
+            let bit = 1 << slot;
+            if focused() {
+                // Back in front: the button that sent the other window
+                // away is let go before the title sees the pad again.
+                if self.away & bit == 0 || (pad.buttons == 0 && pad.left_trigger < 0.5 && pad.right_trigger < 0.5) {
+                    self.away &= !bit;
+                    return Some(pad);
+                }
+                return Some(PadState::default());
+            }
+            self.away |= bit;
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                println!(
+                    "input          another window is in front: the pads read at rest until ours is back (LARP_PAD_BACKGROUND=1 gives them always)"
+                );
+            });
+            Some(PadState::default())
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
