@@ -71,7 +71,7 @@ pub(crate) struct Host {
     queues: [ID3D12CommandQueue; 2],
     /// A queue of its own for the swap chain's presents (`LARP_PRESENT_QUEUE`:
     /// `1` on, `0` off; unset, on for an AMD card, the only one it was tried
-    /// on; none with Streamline's device proxy): a present, and a
+    /// on, and for an NVIDIA one, to be tried there; none with Streamline's device proxy): a present, and a
     /// picture frame generation shows between the title's, does not wait
     /// behind the frames the title has sent to the graphics queue. With it,
     /// a fence signalled on the graphics queue behind what a present shows,
@@ -3217,7 +3217,7 @@ fn create() -> windows::core::Result<Host> {
             CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
                 .and_then(|adapter| adapter.GetDesc1())
-                .is_ok_and(|d| d.VendorId == 0x1002)
+                .is_ok_and(|d| d.VendorId == 0x1002 || d.VendorId == 0x10de)
         });
         let present_queue: Option<ID3D12CommandQueue> = if through_streamline.is_none() && present_asked {
             device
@@ -3235,7 +3235,7 @@ fn create() -> windows::core::Result<Host> {
             if present_queue.is_some() {
                 "a queue of their own (LARP_PRESENT_QUEUE=0: on the graphics queue)"
             } else {
-                "the graphics queue (LARP_PRESENT_QUEUE=1: on a queue of their own, tried on AMD cards only)"
+                "the graphics queue (LARP_PRESENT_QUEUE=1: on a queue of their own, tried on AMD cards only, on by itself for AMD and NVIDIA)"
             }
         );
         let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
