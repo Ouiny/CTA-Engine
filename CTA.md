@@ -17,6 +17,7 @@ LarpCity makes one release branch per GPU family, each built with the same comma
 | 2026-12-10 | `larp warm`: makes the host pipelines earlier runs listed with no title running, printing `warm <made> / <of>` as it goes and `warm done <made> / <of> in <s> s` at the end (`apps/larp/src/warm.rs`, `larp_gpu::pipeline::warm`). |
 | 2026-12-10 | `larp warm --check`: prints `warm check <missing> / <of>`, how many of those pipelines have no blob on disk, without making any (`larp_gpu::pipeline::check_warm`). Translations come from the shader cache only (`larp_pipeline::lookup_only`), and the warm manifest is asked before a pipeline is described. |
 | 2026-12-10 | A compute pipeline only named by `warm --check` is passed over, not said as refused (`pipeline/host.rs`). |
+| 2026-12-10 | Pads: a pad reads at rest while another process's window is in front (a launcher's menu shown over the title no longer drives the title behind it), and until its buttons are let go once the title's window is back. `LARP_PAD_BACKGROUND=1` gives the pads always, as before (`larp-hle`, `modules/gameinput`). |
 
 Run `larp warm` with the environment of the runs it is for: a translation switch changes what is made. The settings menu's choices (`settings.ini`, applied to the environment by `larp run`) are not applied by `larp warm`, so a choice that only the menu sets can make the warm manifest's identity differ from the game's; the game then describes those pipelines again instead of skipping them by the manifest (nothing is wrong, the shortcut is lost).
 
