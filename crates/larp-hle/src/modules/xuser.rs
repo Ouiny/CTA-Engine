@@ -227,6 +227,27 @@ extern "system" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    // The request the token is for says what the title unlocks.
+    let body = if _body.is_null() || _body_size == 0 || _body_size > 1 << 16 {
+        &[][..]
+    } else {
+        // SAFETY: the title's body for the request, `_body_size` bytes, alive for the call.
+        unsafe { std::slice::from_raw_parts(_body.cast::<u8>(), _body_size) }
+    };
+    super::achievements::asked(
+        &text(_method).unwrap_or_default(),
+        &text(url).unwrap_or_default(),
+        body,
+    );
+    if super::xnetworking::probe() {
+        tracing::info!(
+            method = text(_method).unwrap_or_default(),
+            url = text(url).unwrap_or_default(),
+            headers = _header_count,
+            body_bytes = _body_size,
+            "online probe: token and signature asked for (answered: failed to get token)"
+        );
+    }
     tracing::debug!(
         url = text(url).unwrap_or_default(),
         "token and signature: offline"
