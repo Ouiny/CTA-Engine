@@ -166,6 +166,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// 2M-slot heap.
+    intel: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -226,7 +230,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -286,7 +290,25 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+}
+
+/// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+/// getters behind a branch: where the translator's own ray queries have them so
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+fn committed_guard() -> bool {
+    larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
+}
+
+/// The build of replacement `file` for this host: its `intel/` build where `guard`
+/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
+/// the file itself on every other host and for every other program.
+fn host_build(file: &File, guard: bool) -> &File {
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -340,23 +362,22 @@ fn switched_off() -> bool {
 }
 
 /// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
-/// `none`, in any case, the spaces around it left out. (`OFF` was taken
-/// for a folder of that name, and `larp run` stopped at the start.)
+/// `none`, in any case, the spaces and quotes around it left out. (`OFF`
+/// was taken for a folder of that name, and `larp run` stopped at the start.)
 fn off_value(value: &str) -> bool {
-    let value = value.trim();
+    let value = value.trim().trim_matches('"').trim();
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
-/// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
-/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
-/// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `larp run` at the start. Spaces alone name none
-/// (the default folders are looked for, as when it is unset).
+/// The folder a `LARP_SHADER_REPLACE` value names, the spaces and quotes
+/// around it left out as for the other folder variables
+/// ([`larp_core::config::env_path_value`]): a cmd line's `set X=<folder> &&
+/// ...` keeps the space before `&&`, `set X="<folder>"` keeps the quotes, and
+/// the folder with either could not be read, which stopped `larp run` at the
+/// start. Nothing left names none (the default folders are looked for, as
+/// when it is unset).
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
-    match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
-        None => Some(PathBuf::from(value)),
-    }
+    larp_core::config::env_path_value(value)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -595,6 +616,12 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+            intel.wide =
+                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
+                    .map(Box::new);
+            file.intel = Some(Box::new(intel));
+        }
     }
 }
 
@@ -808,6 +835,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1483,7 +1511,7 @@ mod env_tests {
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {
-        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 ", "\"off\""] {
             assert!(off_value(v), "{v:?} turns the replacements off");
         }
         for v in ["1", r"D:\shaders", "offline"] {
@@ -1497,7 +1525,13 @@ mod env_tests {
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        // Only spaces: as if unset, the default folders are looked for.
+        // cmd keeps the quotes of `set X="D:\My Games\shader-replace"`.
+        assert_eq!(
+            named_folder(OsStr::new(r#""D:\My Games\shader-replace" "#)),
+            Some(PathBuf::from(r"D:\My Games\shader-replace"))
+        );
+        // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+        assert_eq!(named_folder(OsStr::new(r#""""#)), None);
     }
 }

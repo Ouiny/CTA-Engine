@@ -85,6 +85,9 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::join_edges()),
         ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -103,6 +106,14 @@ fn build() -> &'static [u8; 32] {
             hash.update(b"LARP_NO_LIVE_QUADS=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
+        }
+        // And the forms for an Intel card under Windows (`larp_shader::emit::intel_forms`:
+        // the host's default and what their variables ask), as `LARP_NO_LIVE_QUADS` above:
+        // nothing where none is on, so the keys of other hosts stay as they were.
+        let intel_forms = larp_shader::emit::intel_forms();
+        if intel_forms != 0 {
+            hash.update(b"INTEL_FORMS=");
+            hash.update(&[intel_forms, 0]);
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());

@@ -106,14 +106,12 @@ pub(crate) struct HostHeap {
     /// whole ring under the lock every taker needs. (A free run that lies
     /// across the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
-    /// View heaps: the bytes per element of the buffer view at each title
-    /// slot, for shaders that pick a buffer by an index they compute
+    /// View heaps: the bytes per element of the buffer view at each host
+    /// slot (plus `VIEW_INTEGER`/`VIEW_SIGNED` bits), for shaders that pick a
+    /// buffer by index or issue buffer atomics through typed integer views
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
-    /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
-    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping ([`Strides`]).
+    strides: Option<(ID3D12Resource, u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -219,6 +217,29 @@ fn view_kind(view: &View) -> u32 {
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
+    }
+}
+
+/// The `SLOT_STRIDES` dword for `view`: its element stride OR'ed with
+/// `VIEW_INTEGER` / `VIEW_SIGNED` when it is a typed integer buffer view
+/// (0 for non-buffer views).
+pub(super) fn view_stride_word(view: &View) -> u32 {
+    view_stride(view).unwrap_or(0) | view_kind(view)
+}
+
+/// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
+/// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
+/// relative to the start of the typed view. Elsewhere `shift` as it is.
+pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
+    if !table_atomics() {
+        return shift;
+    }
+    if (stride_word & (VIEW_INTEGER | VIEW_STRIDE_BITS)) == (VIEW_INTEGER | 4) {
+        debug_assert_eq!(shift, 0, "typed 4-byte integer buffer view must have SLOT_SHIFTS == 0");
+        0
+    } else {
+        shift
     }
 }
 
@@ -513,7 +534,8 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
+        let strides = table("element strides by view heap slot")
+            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32, count))));
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -525,6 +547,14 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        if !sampler && table_atomics() && slots_end > larp_shader::emit::SLOT_STRIDES_COUNT {
+            tracing::warn!(
+                slots_end,
+                table = larp_shader::emit::SLOT_STRIDES_COUNT,
+                "host view heap: its slots go past the table of strides; atomics through tables' views in \
+                 the slots past it stay raw (LARP_TABLE_ATOMICS)"
+            );
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
@@ -557,12 +587,6 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
-                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
-                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
-            } else {
-                Box::new([])
-            },
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -586,7 +610,8 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            let strides = h.strides.as_ref().map(|s| s.2.clone());
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1014,6 +1039,13 @@ pub(crate) mod drawstat {
     }
 }
 
+/// Whether the `failures`-th dynamic-slot refusal is worth a warning line:
+/// the first, and every 1024th after — exhaustion that persists stays
+/// visible in the log without a line per refused take.
+fn dynamic_refusal_due(failures: u64) -> bool {
+    failures == 1 || failures % 1024 == 0
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1052,8 +1084,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(failures) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1179,6 +1214,13 @@ impl HostHeap {
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+    }
+
+    /// Host slot `index` now holds a view with stride/kind word `stride_val`
+    /// (`larp_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
+    /// kept with [`table_atomics`] only ([`write_stride`]).
+    pub(crate) fn set_stride(&self, index: u32, stride_val: u32) {
+        write_stride(self.strides.as_ref().map(|s| &*s.2), index, stride_val);
     }
 
     /// The table's buffer, for a list to hold.
@@ -1346,21 +1388,8 @@ impl HostHeap {
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
+        if let Some((_, _, strides)) = &self.strides {
+            strides.write(index, stride_val);
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
@@ -1434,6 +1463,7 @@ impl HostHeap {
             null_view(self.cpu(index));
         }
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
@@ -1467,7 +1497,10 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        let stride_word = if kept.is_some() { view_stride_word(view) } else { 0 };
+        let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
+        self.set_shift(index, shift);
+        self.set_stride(index, stride_word);
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1483,6 +1516,7 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -1546,6 +1580,7 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1554,6 +1589,7 @@ impl HostHeap {
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep(index, None);
     }
 
@@ -1588,6 +1624,7 @@ impl HostHeap {
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1596,6 +1633,7 @@ impl HostHeap {
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1984,7 +2022,8 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), view_stride_word(&view));
+            self.set_shift(index, shift);
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -2388,6 +2427,74 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
+/// Whether the table of strides is kept for every slot a table's view can be in, not only
+/// where a view is written into a title slot: the translator's typed atomics through
+/// tables' views are on (`larp_shader::emit::table_atomics`: an Intel card under Windows,
+/// or as `LARP_TABLE_ATOMICS` asks). Asked once, at the first view heap, which is made
+/// after the host device. On every other host the table is written where and as it was.
+fn table_atomics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(larp_shader::emit::table_atomics)
+}
+
+/// A view heap's table of element strides and typed integer view flags
+/// (`larp_shader::emit::SLOT_STRIDES`): the dwords shaders read, mapped, and (with
+/// `LARP_OPT_VIEW_MIRROR`, or with [`table_atomics`]) what each holds in memory of ours,
+/// so that a store of the value a dword has skips the write-combined mapping.
+pub(crate) struct Strides {
+    card: *mut u32,
+    /// The copy: of the title's slots with `LARP_OPT_VIEW_MIRROR` alone (as before the
+    /// table was kept for other slots), of the whole table with [`table_atomics`], else
+    /// empty (every store goes to the mapping).
+    held: Box<[std::sync::atomic::AtomicU32]>,
+}
+// SAFETY: the mapping stands for the run; a slot's dword is updated atomically
+// in `held` and written volatile to the upload mapping ([`Strides::write`]).
+unsafe impl Send for Strides {}
+// SAFETY: as above.
+unsafe impl Sync for Strides {}
+
+impl Strides {
+    /// Over the table mapped at `card`, of a heap with `count` title slots.
+    fn new(card: *mut u32, count: u32) -> Self {
+        let len = if table_atomics() {
+            larp_shader::emit::SLOT_STRIDES_COUNT as usize
+        } else if crate::perf_flags::opt_view_mirror() {
+            (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize)
+        } else {
+            0
+        };
+        Self { card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+    }
+
+    /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
+    fn write(&self, index: u32, val: u32) {
+        if index >= larp_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        if let Some(held) = self.held.get(index as usize)
+            && held.swap(val, std::sync::atomic::Ordering::Relaxed) == val
+        {
+            return;
+        }
+        // SAFETY: inside the mapping; shaders read it while we write (a
+        // dword, either value is one the slot had).
+        unsafe { self.card.add(index as usize).write_volatile(val) };
+    }
+}
+
+/// The word of the table of strides for a slot written outside the title's view writes
+/// (a staged view, a null, a raw view of ours): kept with [`table_atomics`] only, where
+/// atomics through tables' views read it. Elsewhere nothing reads those dwords and they
+/// stay as they were.
+pub(super) fn write_stride(strides: Option<&Strides>, index: u32, val: u32) {
+    if let Some(strides) = strides
+        && table_atomics()
+    {
+        strides.write(index, val);
+    }
+}
+
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
 /// dwords shaders read, mapped, and what each of them holds, in memory of
 /// ours.
@@ -2462,7 +2569,15 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+fn buffer_view_ok(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    uav: bool,
+) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2490,6 +2605,77 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || {
+            // VKD3D-Proton derives the typed UAV bit from storage images.
+            // Buffer UAVs use storage texel buffers, e.g. R32G32B32_FLOAT on RADV.
+            let required = if uav && !crate::host::on_wine() {
+                D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+            } else {
+                D3D12_FORMAT_SUPPORT1_BUFFER
+            };
+            buffer_format_support(format).0 & required.0 == required.0
+        })
+}
+
+fn buffer_srv_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_SRV, width: u64) -> bool {
+    buffer_view_ok(
+        format,
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+        width,
+        false,
+    )
+}
+
+fn buffer_uav_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_UAV, width: u64) -> bool {
+    buffer_view_ok(
+        format,
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+        width,
+        true,
+    )
+}
+
+/// Typed buffer views need the device's format support as well as a legal
+/// byte range. An element size alone does not imply buffer support.
+fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+    // All formats whose size `resource::element` knows fit here. Each is
+    // queried once for the process's host device, with no lock afterwards.
+    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] =
+        [const { std::sync::OnceLock::new() }; 256];
+    let Some(slot) = FORMATS.get(format.0 as usize) else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    if let Some(&cached) = slot.get() {
+        return cached;
+    }
+    let Some(host) = host() else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    *slot.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: a plain query into our own structure.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        if asked.is_ok() {
+            support.Support1
+        } else {
+            D3D12_FORMAT_SUPPORT1_NONE
+        }
+    })
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -3038,7 +3224,7 @@ fn buffer_srv_on(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_srv_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3170,7 +3356,7 @@ fn buffer_uav(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_uav_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -3928,8 +4114,20 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the dimension.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4273,6 +4471,16 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    #[test]
+    fn dynamic_slot_refusals_warn_first_and_every_1024th() {
+        assert!(dynamic_refusal_due(1));
+        assert!(!dynamic_refusal_due(2));
+        assert!(!dynamic_refusal_due(1023));
+        assert!(dynamic_refusal_due(1024));
+        assert!(!dynamic_refusal_due(1025));
+        assert!(dynamic_refusal_due(2048));
     }
 
     /// Typed buffer views of integer formats are marked in the table of
@@ -5262,5 +5470,100 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn formats_without_buffer_support_fail_the_host_check() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: format,
+                ..Default::default()
+            };
+            // SAFETY: a plain query into our own structure.
+            unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            }
+            .unwrap();
+            let supports_buffer = support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0;
+            if format == DXGI_FORMAT_D32_FLOAT || !crate::host::on_wine() {
+                assert!(!supports_buffer, "format {} unexpectedly supports buffers", format.0);
+            }
+            assert_eq!(
+                buffer_view_ok(format, 0, 16, 0, false, 4096, false),
+                supports_buffer,
+                "buffer validation disagrees with host format support for format {}",
+                format.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_srv_buffer_format_is_not_necessarily_a_uav_format() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: a plain query into our own structure.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .unwrap();
+        assert_ne!(support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
+        let expected_uav =
+            crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
+    }
+
+    #[test]
+    fn buffer_view_callers_validate_by_descriptor_type() {
+        let Some(_) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        let srv = D3D12_BUFFER_SRV { NumElements: 16, ..Default::default() };
+        let uav = D3D12_BUFFER_UAV { NumElements: 16, ..Default::default() };
+        assert!(buffer_srv_view_ok(format, &srv, 4096));
+        assert_eq!(
+            buffer_uav_view_ok(format, &uav, 4096),
+            buffer_view_ok(format, 0, 16, 0, false, 4096, true),
+        );
+    }
+
+    #[test]
+    fn supported_typed_buffer_views_stay_available() {
+        let Some(_) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+            for uav in [false, true] {
+                assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
+            }
+        }
+        for uav in [false, true] {
+            assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
+            assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
+        }
     }
 }

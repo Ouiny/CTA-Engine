@@ -951,7 +951,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
-    use super::{downscaled, oversized_generation_warning};
+    use super::{downscaled, fitting_size, oversized_generation_warning, frames_generated, OUTPUT_SIZE, PRESENT_WINDOW};
+    use std::sync::atomic::Ordering;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -964,7 +965,7 @@ mod oversized_generation_tests {
         // 56% more pixels made than shown.
         let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
         assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
-        let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
+        let said = oversized_generation_warning((3840, 2160), (2560, 1440), OFFERED).unwrap();
         assert!(
             said.starts_with(
                 "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
@@ -979,13 +980,43 @@ mod oversized_generation_tests {
         ));
     }
 
+    /// The resolution setting's choices (`larp_game::settings`).
+    const OFFERED: &[(u32, u32)] =
+        &[(3840, 2160), (5120, 1440), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+    #[test]
+    fn the_advice_names_a_size_the_setting_takes_that_the_window_shows_whole() {
+        // A framed window on a 1440p screen: the client is not a size the
+        // setting takes, and 2560x1440 does not fit in it.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), OFFERED).unwrap();
+        assert!(said.contains("LARP_RESOLUTION=1920x1080 or the F10 Resolution row (#2445)"), "{said}");
+        assert!(!said.contains("2560x1377 or"), "{said}");
+        // A 1366x768 screen: 1280x720.
+        let said = oversized_generation_warning((1920, 1080), (1366, 768), OFFERED).unwrap();
+        assert!(said.contains("LARP_RESOLUTION=1280x720"), "{said}");
+        // An exact fit is named as it is.
+        assert_eq!(fitting_size(OFFERED, (2560, 1440)), Some((2560, 1440)));
+        // A wide client takes the widest that fits, by pixels.
+        assert_eq!(fitting_size(OFFERED, (5120, 1440)), Some((5120, 1440)));
+    }
+
+    #[test]
+    fn a_window_no_offered_size_fits_in_is_told_so() {
+        let said = oversized_generation_warning((3840, 2160), (1000, 600), OFFERED).unwrap();
+        assert!(said.contains("No output size the title offers fits in this window"), "{said}");
+        assert!(!said.contains("LARP_RESOLUTION="), "{said}");
+        // Sizes not known yet: no number is named.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), &[]).unwrap();
+        assert!(said.contains("a size no larger than the window: LARP_RESOLUTION or"), "{said}");
+    }
+
     #[test]
     fn a_stretched_window_scales_down_only_one_axis() {
         // 4K stretched across a 5120x1440 ultrawide client: scaled up across
         // (all its columns' samples shown), two thirds down.
         let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
         assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
-        let said = oversized_generation_warning((3840, 2160), (5120, 1440)).unwrap();
+        let said = oversized_generation_warning((3840, 2160), (5120, 1440), OFFERED).unwrap();
         assert!(
             said.contains("(to 100% of their width and 67% of their height): 33%"),
             "{said}"
@@ -1002,9 +1033,33 @@ mod oversized_generation_tests {
         assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
         assert_eq!(downscaled((3840, 2160), (0, 0)), None);
         assert_eq!(
-            oversized_generation_warning((1920, 1080), (2560, 1440)),
+            oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
         );
+
+/// `frames_generated` is reached only after a frame is generated, so the
+    /// states where it must say nothing are the ones before that: no window,
+    /// no output size, and the once-per-run latch. The message itself is the
+    /// helper's, covered above and by the sizing tests.
+    #[test]
+    fn frames_generated_says_nothing_before_a_frame_is_generated() {
+        // Frame generation off, or asked for on a host with no generator: no
+        // frame is generated, so this is what a run in those states shows.
+        PRESENT_WINDOW.store(0, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+        frames_generated();
+
+        // A window with no output size yet (the swap chain not made).
+        PRESENT_WINDOW.store(1, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+
+        // The once-per-run latch: the counter moves, the warning is said at
+        // most once, and nothing here asserts on the log text.
+        OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
+        frames_generated();
+    }
     }
 }
 
@@ -1131,6 +1186,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1991,12 +2047,13 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -2414,6 +2471,37 @@ pub(crate) fn private_bytes() -> u64 {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     c.PagefileUsage as u64
+}
+
+/// The system's commit charge and its limit, in bytes (`CommitTotal` and
+/// `CommitLimit` of the performance information: the commit of every
+/// process together, and what the physical memory and the page files can
+/// back). One call, no walk; `None` when the system does not answer. Said
+/// beside [`private_bytes`] in the memory line, so the system's commit
+/// can be told from the process's own.
+pub(crate) fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let page = info.PageSize as u64;
+    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+}
+
+/// The memory line's commit fields, appended after its other fields (tools
+/// read the line by its fields, so the earlier ones keep their words): the
+/// process's commit (its private bytes), then the system's commit and
+/// limit when the system said them.
+pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
+    match system {
+        Some((used, limit)) => {
+            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
+        }
+        None => format!("; process commit {} MB; system commit unknown", process >> 20),
+    }
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -3426,8 +3514,10 @@ fn create() -> windows::core::Result<Host> {
         );
         if is_intel() {
             tracing::info!(
+                intel_forms = larp_shader::emit::intel_forms(),
                 "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
-                 default, no-op blend on targets with write mask 0; NVIDIA and AMD unaffected)"
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
+                 AMD unaffected)"
             );
         }
         let is_amd = adapter
@@ -3455,6 +3545,9 @@ fn create() -> windows::core::Result<Host> {
                 "LARP_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
             );
         }
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
+        // `LARP_HOST_FLOAT` only acts there too.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -3469,6 +3562,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3499,6 +3593,75 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = Host::nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -3687,6 +3850,10 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// A mesh pipeline is currently bound on this host list (`crate::mesh_rest`).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// Number of times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    mesh_rests: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3762,7 +3929,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: Notes,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -3790,6 +3957,35 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// A host list's notes, shared with [`NOTED`].
+type Notes = std::sync::Arc<Mutex<Vec<Note>>>;
+
+/// With device-removed data on: the notes of every live host list, by its
+/// D3D12 list's address. A removal first seen outside a submission (a list
+/// that does not reset, a buffer that is not made) has no lists at hand to
+/// pair the runtime's marker commands with: its report read "no marker" at
+/// every command (v1.3.0-arc-rc.1 on an Arc B580). Empty with the data off.
+static NOTED: Mutex<Vec<(usize, std::sync::Weak<Mutex<Vec<Note>>>)>> = Mutex::new(Vec::new());
+
+/// The notes of a new host list over `list`, kept in [`NOTED`] with
+/// device-removed data on.
+fn notes_of(list: &ID3D12GraphicsCommandList) -> Notes {
+    let notes = Notes::default();
+    if dred_on() {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.retain(|(_, n)| n.strong_count() > 0);
+        noted.push((list.as_raw() as usize, std::sync::Arc::downgrade(&notes)));
+    }
+    notes
+}
+
+/// The notes of the live host list over the D3D12 list at `list`
+/// ([`NOTED`]): the newest, if the runtime gave the address out again.
+fn noted(list: usize) -> Option<Notes> {
+    let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.iter().rev().find(|(l, _)| *l == list).and_then(|(_, n)| n.upgrade())
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -8168,6 +8364,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let notes = notes_of(&list);
             Ok(HostList {
                 list,
                 list7,
@@ -8183,6 +8380,8 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -8204,7 +8403,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
-                notes: Mutex::default(),
+                notes,
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -8608,6 +8807,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -8922,11 +9122,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_unique_upload_buffers(
+            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+        );
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -9078,17 +9276,14 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -12087,32 +12282,50 @@ impl Host {
                      lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
                 );
             }
+            // The marker texts the runtime kept itself, where it did (its
+            // contexts, device-removed data 1.2): for lists that are not
+            // host lists of ours.
+            let contexts = runtime_contexts(&dred);
+            let mut waiting = 0;
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
+                    if done == 0 && run.is_none() {
+                        // Behind the list the card stood in: said as a count.
+                        waiting += 1;
+                        plain = p.pNext;
+                        continue;
+                    }
+                    text.push_str(&format!(
+                        "; a list stopped at command {done} of {} ({})",
+                        p.BreadcrumbCount,
+                        op_name(history[done as usize])
+                    ));
+                    for (what, name) in [("list", p.pCommandListDebugNameW), ("queue", p.pCommandQueueDebugNameW)] {
+                        if !name.is_null() {
+                            text.push_str(&format!(", {what} {:?}", name.to_string().unwrap_or_default()));
+                        }
+                    }
+                    // The k-th marker command is the k-th note: of the lists
+                    // at hand, else of the live host list at that address.
+                    let notes = run.map(|r| r.notes.clone()).or_else(|| list.and_then(|l| noted(l as usize)));
+                    let markers = match &notes {
+                        Some(notes) => {
+                            let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                            text.push_str(&notes_against(history, notes.len()));
+                            marker_texts(history, &notes, fault_va)
+                        }
+                        None => contexts
                             .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                            .find(|(l, count, _)| Some(*l) == list.map(|l| l as usize) && *count == p.BreadcrumbCount)
+                            .map(|(_, _, texts)| texts.clone())
+                            .unwrap_or_default(),
+                    };
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
@@ -12121,6 +12334,9 @@ impl Host {
                     }
                 }
                 plain = p.pNext;
+            }
+            if waiting > 0 {
+                text.push_str(&format!("; {waiting} more lists had not started (none of their commands done)"));
             }
         }
         text
@@ -12335,6 +12551,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12454,6 +12671,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -12739,6 +12957,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -12756,6 +12975,31 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
+    pub(crate) fn mesh_bound(&self) {
+        crate::mesh_rest::note_mesh_bind();
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// If a mesh pipeline is bound, replaces it with the plain vertex rest
+    /// pipeline (`crate::mesh_rest`) before other commands are recorded.
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if crate::mesh_rest::record(&self.list) {
+            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::mesh_rest::fence(&self.list);
+    }
+
+    /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    pub(crate) fn rests(&self) -> u64 {
+        self.mesh_rests.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -12857,6 +13101,19 @@ impl HostList {
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
+        }
+    }
+
+    /// With device-removed data on: notes a command of the layer's own
+    /// about to be recorded (a ray-tracing structure build, a pass of the
+    /// layer's compute), in every build, so the report names it as it
+    /// names the title's. Nothing with the data off.
+    pub(crate) fn note_own(&self, what: &'static str) {
+        if dred_on() {
+            #[cfg(feature = "diagnostics")]
+            self.note(|| what.to_owned(), None);
+            #[cfg(not(feature = "diagnostics"))]
+            self.marker(what.to_owned(), None);
         }
     }
 
@@ -14623,8 +14880,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -14658,17 +14916,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -14894,12 +15155,31 @@ fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)>
     Some((kw, kh, 1.0 - kw * kh))
 }
 
+/// The largest of the `offered` output sizes (by pixels) that a `client`-sized
+/// window shows whole, if one does.
+fn fitting_size(offered: &[(u32, u32)], client: (u32, u32)) -> Option<(u32, u32)> {
+    offered
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w > 0 && h > 0 && w <= client.0 && h <= client.1)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+}
+
 /// The warning for frame generation making `output`-sized frames shown in a
-/// `client`-sized window, if it scales them down (#2445).
-fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
+/// `client`-sized window, if it scales them down (#2445). Its advice names
+/// a size the resolution setting takes (`offered`, its choices): the
+/// largest the window shows whole, or that none does. A window's client
+/// area is seldom one of them (a framed window is the screen less its
+/// title bar), and `LARP_RESOLUTION` refuses other sizes.
+fn oversized_generation_warning(output: (u32, u32), client: (u32, u32), offered: &[(u32, u32)]) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
+    let advice = match fitting_size(offered, client) {
+        Some((w, h)) => format!("Set the output to a size the window shows whole: LARP_RESOLUTION={w}x{h} or the F10 Resolution row"),
+        None if offered.is_empty() => "Set the output to a size no larger than the window: LARP_RESOLUTION or the F10 Resolution row".to_owned(),
+        None => "No output size the title offers fits in this window: make the window larger, or use borderless or fullscreen".to_owned(),
+    };
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. {advice} (#2445)",
         output.0,
         output.1,
         client.0,
@@ -14907,8 +15187,6 @@ fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Optio
         kw * 100.0,
         kh * 100.0,
         surplus * 100.0,
-        client.0,
-        client.1
     ))
 }
 
@@ -14960,7 +15238,7 @@ pub(crate) fn frames_generated() {
     }
     let output = ((size >> 32) as u32, size as u32);
     if let Some(warning) =
-        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client))
+        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, crate::output_mode::output_sizes()))
         && !SAID.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("{warning}");
@@ -15338,6 +15616,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15522,10 +15801,14 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::mesh_rest::line(frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -16152,6 +16435,23 @@ mod meter_tests {
     }
 
     #[test]
+    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
+            "; process commit 6144 MB; system commit 21500 of 26169 MB"
+        );
+        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
+    }
+
+    #[test]
+    fn the_process_and_system_commit_are_read() {
+        assert!(private_bytes() > 0);
+        let (used, limit) = system_commit().expect("the system's commit");
+        assert!(used > 0 && used <= limit, "{used} of {limit}");
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 adapter"]
     fn the_card_memory_line_follows_the_frame_line_at_info() {
         let _serial = serial();
@@ -16495,10 +16795,12 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 2;"));
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
         bury(10);
@@ -16509,6 +16811,7 @@ mod execute_own_retirement_tests {
         bury(11);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Unwind inside guarded scope releases pending items without stranding when idle.
         let unwound = Arc::new(AtomicBool::new(false));
@@ -18160,12 +18463,15 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+            })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -18760,13 +19066,126 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+/// The marker texts the runtime kept itself (the contexts of
+/// device-removed data 1.2: the text of each marker command, by its place
+/// in the list's history), per list: its address, its command count, the
+/// texts. Empty where the runtime has none.
+///
+/// # Safety
+/// `dred` is the device's; its output is the runtime's, valid while the
+/// device lives.
+unsafe fn runtime_contexts(dred: &ID3D12DeviceRemovedExtendedData1) -> Vec<(usize, u32, Vec<(u32, String)>)> {
+    let mut lists = Vec::new();
+    // SAFETY: nodes are walked as linked; contexts have their count.
+    unsafe {
+        let Ok(output) = dred.GetAutoBreadcrumbsOutput1() else {
+            return lists;
+        };
+        let mut node = output.pHeadAutoBreadcrumbNode;
+        while let Some(n) = node.as_ref()
+            && lists.len() < 4096
+        {
+            let list = n.pCommandList.as_ref().map_or(0, |l| l.as_raw() as usize);
+            if list != 0 && n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                let contexts = std::slice::from_raw_parts(n.pBreadcrumbContexts, n.BreadcrumbContextsCount.min(65536) as usize);
+                let texts = contexts
+                    .iter()
+                    .filter(|c| !c.pContextString.is_null())
+                    .map(|c| {
+                        let text: String = c.pContextString.to_string().unwrap_or_default().chars().take(400).collect();
+                        (c.BreadcrumbIndex, text)
+                    })
+                    .collect();
+                lists.push((list, n.BreadcrumbCount, texts));
+            }
+            node = n.pNext;
+        }
+    }
+    lists
+}
+
+/// The marker commands of a list's `history` with the texts noted for
+/// them, by place in the history: the k-th marker command is the k-th
+/// note (`HostList::marker`). A note of a copy says where the faulting
+/// address `fault_va` lies against the range it reads.
+fn marker_texts(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>) -> Vec<(u32, String)> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes)
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// Says when a list's `history` has another number of marker commands
+/// than the `notes` kept for it: the host list was reset or recorded again
+/// since, and the texts paired with its commands may be another
+/// recording's. Nothing when they agree.
+fn notes_against(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: usize) -> String {
+    let markers = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    if markers == notes {
+        String::new()
+    } else {
+        format!(
+            " (its {markers} marker commands against {notes} texts kept: the list was recorded again since, the \
+             texts may not be these commands')"
+        )
+    }
+}
+
+/// A breadcrumb command's kind by name, with its number
+/// (`D3D12_AUTO_BREADCRUMB_OP`): the kinds our lists record.
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op.0 {
+        0 => "SetMarker",
+        1 => "BeginEvent",
+        2 => "EndEvent",
+        3 => "DrawInstanced",
+        4 => "DrawIndexedInstanced",
+        5 => "ExecuteIndirect",
+        6 => "Dispatch",
+        7 => "CopyBufferRegion",
+        8 => "CopyTextureRegion",
+        9 => "CopyResource",
+        10 => "CopyTiles",
+        11 => "ResolveSubresource",
+        12 => "ClearRenderTargetView",
+        13 => "ClearUnorderedAccessView",
+        14 => "ClearDepthStencilView",
+        15 => "ResourceBarrier",
+        17 => "Present",
+        18 => "ResolveQueryData",
+        19 => "BeginSubmission",
+        20 => "EndSubmission",
+        25 => "ResolveSubresourceRegion",
+        26 => "WriteBufferImmediate",
+        31 => "BuildRaytracingAccelerationStructure",
+        32 => "EmitRaytracingAccelerationStructurePostbuildInfo",
+        33 => "CopyRaytracingAccelerationStructure",
+        34 => "DispatchRays",
+        42 => "DispatchMesh",
+        45 => "Barrier",
+        46 => "BeginCommandList",
+        _ => return format!("op {}", op.0),
+    };
+    format!("op {} {name}", op.0)
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// barriers overlaps on the GPU; a barrier is either kind, the enhanced
+/// ones the host lists record too), by kind, and what the markers just
+/// before them say (`HostList::note_op`, `HostList::note_program`,
+/// `HostList::note_own`: with device-removed data on). `done` is the
+/// first command the card had not finished.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -18776,8 +19195,9 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let mut shown = 0;
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // mesh draws stopped at its 45th. And past the barrier after it, to
+    // twelve in all: the card runs ahead of what it has marked done.
+    for i in from.max(done.saturating_sub(4))..history.len() {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
             continue;
@@ -18787,10 +19207,119 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+            .map_or("no marker (a command of the layer's own, not noted)", |(_, s)| s.as_str());
+        let here = if i == done { ", the first not finished" } else { "" };
+        text.push_str(&format!("; command {i} ({}{here}): {marker}", op_name(op)));
     }
     text
+}
+
+#[cfg(test)]
+mod removal_report_tests {
+    use super::*;
+
+    const M: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const EI: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+    const B: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    const C: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION;
+
+    /// The shape of the Arc B580 list of v1.3.0-arc-rc.1 around the command
+    /// it stopped at: enhanced barriers, a marker before each of the
+    /// title's commands, none before the layer's copy.
+    fn history() -> Vec<D3D12_AUTO_BREADCRUMB_OP> {
+        vec![D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, B, M, EI, M, EI, M, D, M, EI, M, D, B, M, D, B, C, B]
+    }
+
+    fn notes() -> Vec<Note> {
+        ["indirect [compute aa]", "indirect [compute bb]", "dispatch [compute cc]", "indirect [compute dd]", "dispatch [compute ee]", "dispatch [compute ff]"]
+            .into_iter()
+            .map(|n| (n.to_owned(), None))
+            .collect()
+    }
+
+    #[test]
+    fn markers_pair_with_notes_in_order() {
+        let markers = marker_texts(&history(), &notes(), None);
+        assert_eq!(markers.len(), 6);
+        assert_eq!(markers[0], (2, "indirect [compute aa]".to_owned()));
+        assert_eq!(markers[2], (6, "dispatch [compute cc]".to_owned()));
+        assert_eq!(markers[5], (13, "dispatch [compute ff]".to_owned()));
+        // Fewer notes than marker commands: the first ones pair, no panic.
+        assert_eq!(marker_texts(&history(), &notes()[..2], None).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_note_places_the_fault() {
+        let history = [M, C];
+        let notes = vec![("copy".to_owned(), Some((0x1000, 0x100)))];
+        assert_eq!(marker_texts(&history, &notes, Some(0x1010))[0].1, "copy (fault at source +0x10)");
+        assert_eq!(marker_texts(&history, &notes, None)[0].1, "copy");
+    }
+
+    #[test]
+    fn stopped_command_is_named_with_its_neighbours() {
+        let history = history();
+        let markers = marker_texts(&history, &notes(), None);
+        let text = in_flight(&history, &markers, 7);
+        // Enhanced barriers bound the stretch.
+        assert!(text.starts_with(", commands 2..12 between its barriers:"), "{text}");
+        assert!(text.contains("; command 3 (op 5 ExecuteIndirect): indirect [compute aa]"), "{text}");
+        assert!(text.contains("; command 7 (op 6 Dispatch, the first not finished): dispatch [compute cc]"), "{text}");
+        assert!(text.contains("; command 9 (op 5 ExecuteIndirect): indirect [compute dd]"), "{text}");
+        // Past the barrier too, and the layer's own command says so.
+        assert!(text.contains("; command 14 (op 6 Dispatch): dispatch [compute ff]"), "{text}");
+        assert!(text.contains("; command 16 (op 7 CopyBufferRegion): no marker (a command of the layer's own, not noted)"), "{text}");
+        assert!(!text.contains("SetMarker"), "{text}");
+    }
+
+    #[test]
+    fn without_notes_every_command_says_so_and_at_most_twelve_are_shown() {
+        let mut history = vec![B];
+        history.extend(std::iter::repeat_n([M, D], 20).flatten());
+        let text = in_flight(&history, &[], 21);
+        assert_eq!(text.matches("; command ").count(), 12, "{text}");
+        assert_eq!(text.matches("no marker").count(), 12, "{text}");
+        // From just before the stopped one, not from the barrier.
+        assert!(!text.contains("; command 2 ("), "{text}");
+        assert!(text.contains("; command 18 (op 6 Dispatch)"), "{text}");
+    }
+
+    #[test]
+    fn legacy_barriers_still_bound_the_stretch() {
+        let history = [D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D, D, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D];
+        assert!(in_flight(&history, &[], 1).starts_with(", commands 1..3 between its barriers:"));
+    }
+
+    #[test]
+    fn a_marker_count_that_differs_from_the_notes_is_said() {
+        assert_eq!(notes_against(&history(), 6), "");
+        let text = notes_against(&history(), 4);
+        assert!(text.contains("its 6 marker commands against 4 texts kept"), "{text}");
+    }
+
+    #[test]
+    fn ops_are_named() {
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH), "op 42 DispatchMesh");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE), "op 31 BuildRaytracingAccelerationStructure");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP(99)), "op 99");
+    }
+
+    #[test]
+    fn notes_are_found_by_list_address_only_with_the_data_on() {
+        let (list, _log) = super::pix_test_support::mock_host_list();
+        let at = list.list.as_raw() as usize;
+        // The mock is not made through `notes_of`: registered here as a
+        // made list is with the data on.
+        NOTED.lock().unwrap().push((at, std::sync::Arc::downgrade(&list.notes)));
+        list.notes.lock().unwrap().push(("dispatch [compute cc]".to_owned(), None));
+        let found = noted(at).expect("registered");
+        assert_eq!(found.lock().unwrap()[0].0, "dispatch [compute cc]");
+        drop(found);
+        drop(list);
+        assert!(noted(at).is_none(), "a dropped list's notes are gone");
+        NOTED.lock().unwrap().retain(|(l, _)| *l != at);
+    }
 }
 
 pub(crate) fn transition(
@@ -19925,6 +20454,8 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            mesh_rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
@@ -19946,7 +20477,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
-            notes: Mutex::default(),
+            notes: Notes::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
@@ -20026,6 +20557,36 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Whether an adapter with this vendor id and description is AMD's
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports an NVIDIA card with
+/// AMD's vendor id unless NVAPI is enabled (`dxgi.hideNvidiaGpu`); the
+/// description keeps the card's name, so such a card is not taken for AMD.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    vendor == 0x1002 && !description.to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+mod amd_adapter_tests {
+    use super::amd_adapter;
+
+    #[test]
+    fn an_amd_card_is_amd() {
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    #[test]
+    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+    }
+
+    #[test]
+    fn other_vendors_are_not_amd() {
+        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    }
+}
+
 #[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;
@@ -20090,5 +20651,67 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once.
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes.
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod mips_retire_batch_tests {
+    use super::dedup_buffers_by_key;
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+
+        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+
+        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
+        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+
+        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty_bytes, 0);
     }
 }
