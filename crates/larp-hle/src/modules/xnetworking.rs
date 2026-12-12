@@ -61,6 +61,40 @@ const OFFLINE: ConnectivityHint = ConnectivityHint {
     roaming: false,
 };
 
+/// The same, but with internet access (level 3): what the probe answers, and
+/// what achievements kept on the host need (`achievements`).
+const ONLINE: ConnectivityHint = ConnectivityHint {
+    level: 3,
+    ..OFFLINE
+};
+
+/// `LARP_ONLINE_PROBE=1`: a trial. The title is told the console has
+/// internet access, while nothing leaves the machine all the same (`net`
+/// blocks as ever), and every service call it then tries is logged at
+/// `INFO`. For finding out what the title's achievements need.
+pub fn probe() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let on = std::env::var("LARP_ONLINE_PROBE").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "online probe: the title is told it has internet access; nothing leaves the machine, its service calls are logged"
+            );
+        }
+        on
+    })
+}
+
+/// Says `what` once (the probe only).
+fn said(what: &'static str) {
+    static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&what) {
+        tracing::info!("online probe: {what}");
+        said.push(what);
+    }
+}
+
 type This = *const Object;
 
 extern "system" fn udp_port(_: This, out: *mut u16) -> HRESULT {
@@ -85,6 +119,12 @@ extern "system" fn security_info_async(
     url: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    if probe() {
+        tracing::info!(
+            url = text(url).unwrap_or_default(),
+            "online probe: security information asked for (answered: unreachable)"
+        );
+    }
     tracing::debug!(
         url = text(url).unwrap_or_default(),
         "security information: offline"
@@ -117,10 +157,21 @@ extern "system" fn verify_certificate(
     _request: *mut c_void,
     _info: *const c_void,
 ) -> HRESULT {
+    if probe() {
+        said("a certificate was to be verified (answered: unreachable)");
+    }
     UNREACHABLE
 }
 
 extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
+    if probe() {
+        said("the connectivity hint was read (answered: internet access)");
+        return put(out, ONLINE);
+    }
+    // The title only reports what it unlocks when it believes it is online.
+    if super::achievements::on() {
+        return put(out, ONLINE);
+    }
     put(out, OFFLINE)
 }
 
@@ -132,6 +183,9 @@ extern "system" fn register(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    if probe() {
+        said("the title listens for connectivity changes");
+    }
     put(out, token())
 }
 extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
